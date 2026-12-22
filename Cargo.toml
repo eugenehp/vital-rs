@@ -2,6 +2,7 @@
 name          = "vital"
 version       = "0.0.3"
 edition       = "2021"
+authors       = ["Eugene Hauptmann"]
 # Inherited from webbluetooth, which requires it. Declared rather than
 # discovered halfway through a build.
 rust-version  = "1.94"
@@ -10,7 +11,6 @@ keywords      = ["eeg", "exg", "ble", "vital", "ads1299"]
 categories    = ["science", "hardware-support", "wasm"]
 license       = "Apache-2.0"
 readme        = "README.md"
-homepage      = "https://github.com/eugenehp/vital-rs"
 repository    = "https://github.com/eugenehp/vital-rs"
 documentation = "https://docs.rs/vital"
 
