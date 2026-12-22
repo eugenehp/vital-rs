@@ -1,6 +1,6 @@
 [package]
 name          = "vital"
-version       = "0.0.3"
+version       = "0.0.4"
 edition       = "2021"
 authors       = ["Eugene Hauptmann"]
 # Inherited from webbluetooth, which requires it. Declared rather than
