@@ -1,6 +1,6 @@
 [package]
 name          = "vital"
-version       = "0.0.2"
+version       = "0.0.3"
 edition       = "2021"
 # Inherited from webbluetooth, which requires it. Declared rather than
 # discovered halfway through a build.
@@ -23,6 +23,22 @@ path = "src/lib.rs"
 name = "vital"
 path = "src/main.rs"
 
+# wb-006 (default) — the webbluetooth version the BLE layer is built against
+# (`webbluetooth` and `webbluetooth-wasm` 0.0.6). One `wb-*` feature per
+# supported version; each selects its own file under `src/ble/`. Exactly one is
+# needed — with none, the build stops and says so — and with more than one,
+# the newest wins, since features have to add up rather than conflict. To
+# support a new version: add `wb-007` and its renamed dependencies (below),
+# and `src/ble/wb007.rs` behind it.
+#
+# Library consumers keep the BLE version when opting out of defaults:
+#
+#   vital = { version = "...", default-features = false, features = ["wb-006"] }
+
+[features]
+default = ["wb-006"]
+wb-006  = ["dep:webbluetooth", "dep:webbluetooth-wasm"]
+
 [dependencies]
 # The `uuid` feature lets `protocol`'s `Uuid` constants be passed straight in,
 # with no conversion at the call sites.
@@ -31,7 +47,11 @@ path = "src/main.rs"
 # consuming graph: Cargo treats 0.0.x releases as mutually incompatible, and
 # `Bluetooth::shared()` memoises into a `OnceLock`, so two copies of the crate
 # means two BLE sessions and devices that will not connect.
-webbluetooth = { version = "0.0.4", features = ["uuid"] }
+#
+# Optional only so that a `wb-*` feature can choose it; see [features]. A
+# later version is added alongside under its own name, e.g.
+#   webbluetooth_007 = { package = "webbluetooth", version = "0.0.7", features = ["uuid"], optional = true }
+webbluetooth = { version = "0.0.6", features = ["uuid"], optional = true }
 # Only `sync`: `mpsc` is the event channel handed to callers, and a channel
 # needs no runtime underneath it. The runtime and timer features are native-only
 # (below) — see the header of `src/platform.rs`.
@@ -48,5 +68,6 @@ env_logger = "0.11"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The two browser primitives `src/platform.rs` routes onto in place of a tokio
-# runtime. Held at the same 0.0.4 `webbluetooth` itself depends on.
-webbluetooth-wasm = "0.0.4"
+# runtime, through `src/ble/wb006.rs`. Held at the same 0.0.6 `webbluetooth`
+# itself depends on.
+webbluetooth-wasm = { version = "0.0.6", optional = true }

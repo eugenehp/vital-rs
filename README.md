@@ -40,6 +40,13 @@ Requires Rust **1.94**, inherited from `webbluetooth`.
 > copies means two BLE sessions and devices that will not connect. The same
 > applies to `vital` itself at `0.0.x`.
 
+> **Or use this crate's copy.** `vital::webbluetooth` (and `vital::webbluetooth_wasm` in a browser) is the `webbluetooth` this crate is built against;
+> reaching it through here rather than a dependency of your own means there is
+> only ever one. Which version it is is a feature, `wb-006` (on by default) —
+> with `default-features = false`, add `features = ["wb-006"]`. All Bluetooth
+> calls go through `src/ble/`, so a new `webbluetooth` is a new `wb-*` feature
+> and one new file there.
+
 For a browser build, nothing extra is needed:
 
 ```sh

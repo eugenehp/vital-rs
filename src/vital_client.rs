@@ -1,6 +1,5 @@
 //! Scanning, connecting, and the command handle.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,14 +8,8 @@ use anyhow::{anyhow, Context, Result};
 use log::{debug, info, warn};
 use tokio::sync::mpsc;
 use uuid::Uuid;
-use webbluetooth::chooser::{Candidate, FirstMatch};
-use webbluetooth::stream::StreamExt;
-use webbluetooth::uuid::BluetoothUuid;
-use webbluetooth::{
-    Bluetooth, BluetoothDevice, DeviceFilter, Grant, LeScanOptions, RemoteGattCharacteristic,
-    RemoteGattServer, RequestDeviceOptions,
-};
 
+use crate::ble::{self, Char, Filter, Link};
 use crate::clock::PacketClock;
 use crate::parse::{decode_accelerometer, decode_battery, decode_eeg_packet};
 use crate::platform;
@@ -32,39 +25,20 @@ use crate::types::{
 
 // ── GATT helpers ──────────────────────────────────────────────────────────────
 
-// The adapter session is `Bluetooth::shared()`: one per process, cloned by every
-// caller. It has to be shared, because a `VitalDevice` is only usable through
-// the session that found it, and a caller may well scan with one `VitalClient`
-// and connect with another.
+// Everything Bluetooth goes through `crate::ble`, which is the one module that
+// names a `webbluetooth` version.
 
-/// What a device request asks for.
+/// What a scan or device request matches.
 ///
 /// Filtering on the **service** rather than the name, because the device's name
 /// lives in its NVS and is user-settable — there is no prefix that reliably
 /// matches one — while `0x2D0D` is in the advertisement (`03 03 0d 2d`) on every
 /// unit. A name prefix is applied on top only if the caller asked for one.
-fn request_options(name_prefix: Option<&str>) -> Result<RequestDeviceOptions> {
-    let mut filter = DeviceFilter::new().service(VITAL_SERVICE_UUID)?;
-    if let Some(prefix) = name_prefix {
-        filter = filter.name_prefix(prefix);
+fn vital_filter(name_prefix: Option<&str>) -> Filter {
+    Filter {
+        service: Some(VITAL_SERVICE_UUID),
+        name_prefix: name_prefix.map(str::to_owned),
     }
-    Ok(RequestDeviceOptions::new()
-        .filter(filter)
-        .optional_service(VITAL_SERVICE_UUID)?)
-}
-
-/// What a scan reports. A scan grants nothing, so this is only about matching.
-fn scan_options(name_prefix: Option<&str>) -> Result<LeScanOptions> {
-    let mut filter = DeviceFilter::new().service(VITAL_SERVICE_UUID)?;
-    if let Some(prefix) = name_prefix {
-        filter = filter.name_prefix(prefix);
-    }
-    Ok(LeScanOptions::new().filter(filter))
-}
-
-/// What adopting a scanned device grants: the one service, no manufacturer data.
-fn vital_grant() -> Result<Grant> {
-    Ok(Grant::new().service(VITAL_SERVICE_UUID)?)
 }
 
 /// Pick one characteristic out of a service's discovered set.
@@ -75,11 +49,10 @@ fn vital_grant() -> Result<Grant> {
 /// `0x2901`. So a UUID lookup can match more than one attribute. Taking the
 /// first match is correct: the characteristic declaration precedes its label in
 /// the table, so discovery reports the real one first.
-fn find_char(chars: &[RemoteGattCharacteristic], uuid: Uuid) -> Result<RemoteGattCharacteristic> {
-    let want = BluetoothUuid::from(uuid);
+fn find_char(chars: &[Char], uuid: Uuid) -> Result<Char> {
     chars
         .iter()
-        .find(|c| *c.uuid() == want)
+        .find(|c| c.uuid() == uuid)
         .cloned()
         .ok_or_else(|| anyhow!("characteristic {uuid} not found on this device"))
 }
@@ -99,7 +72,7 @@ fn now_ms() -> f64 {
 #[derive(Clone)]
 struct StreamContext {
     events: mpsc::Sender<VitalEvent>,
-    gatt: RemoteGattServer,
+    gatt: Link,
     /// So that the disconnect watcher and four forwarders, all of which notice a
     /// dropped link, between them emit exactly one
     /// [`VitalEvent::Disconnected`].
@@ -138,15 +111,15 @@ impl StreamContext {
 /// device's CCCD handler is what arms its sampling task, so this has to be in
 /// place before a [`SensorMode`] is written or the device stays silent.
 async fn subscribe_eeg(
-    characteristic: &RemoteGattCharacteristic,
+    characteristic: &Char,
     ctx: StreamContext,
     mode: Arc<AtomicU16>,
 ) -> Result<()> {
-    let mut notifications = characteristic.start_notifications().await?;
+    let mut notifications = characteristic.notifications().await?;
     platform::spawn(async move {
         let mut clock = PacketClock::for_eeg();
 
-        while let Some(data) = notifications.next().await {
+        while let Some((_, data)) = notifications.next().await {
             let Some(packet) = decode_eeg_packet(&data) else {
                 warn!(
                     "EEG notification was {} bytes, expected 20 — dropped",
@@ -174,13 +147,10 @@ async fn subscribe_eeg(
     Ok(())
 }
 
-async fn subscribe_accelerometer(
-    characteristic: &RemoteGattCharacteristic,
-    ctx: StreamContext,
-) -> Result<()> {
-    let mut notifications = characteristic.start_notifications().await?;
+async fn subscribe_accelerometer(characteristic: &Char, ctx: StreamContext) -> Result<()> {
+    let mut notifications = characteristic.notifications().await?;
     platform::spawn(async move {
-        while let Some(data) = notifications.next().await {
+        while let Some((_, data)) = notifications.next().await {
             match decode_accelerometer(&data) {
                 Some(raw) => {
                     let reading = AccelerometerReading {
@@ -207,13 +177,10 @@ async fn subscribe_accelerometer(
     Ok(())
 }
 
-async fn subscribe_battery(
-    characteristic: &RemoteGattCharacteristic,
-    ctx: StreamContext,
-) -> Result<()> {
-    let mut notifications = characteristic.start_notifications().await?;
+async fn subscribe_battery(characteristic: &Char, ctx: StreamContext) -> Result<()> {
+    let mut notifications = characteristic.notifications().await?;
     platform::spawn(async move {
-        while let Some(data) = notifications.next().await {
+        while let Some((_, data)) = notifications.next().await {
             match decode_battery(&data) {
                 Some(raw) => {
                     let reading = BatteryReading {
@@ -235,13 +202,10 @@ async fn subscribe_battery(
     Ok(())
 }
 
-async fn subscribe_firmware_progress(
-    characteristic: &RemoteGattCharacteristic,
-    ctx: StreamContext,
-) -> Result<()> {
-    let mut notifications = characteristic.start_notifications().await?;
+async fn subscribe_firmware_progress(characteristic: &Char, ctx: StreamContext) -> Result<()> {
+    let mut notifications = characteristic.notifications().await?;
     platform::spawn(async move {
-        while let Some(data) = notifications.next().await {
+        while let Some((_, data)) = notifications.next().await {
             if let Some(chunks_accepted) = firmware::decode_progress(&data) {
                 if ctx
                     .events
@@ -276,7 +240,7 @@ pub struct VitalDevice {
     /// unit has a different id on a different machine; elsewhere it is the
     /// Bluetooth address.
     pub id: String,
-    pub(crate) device: BluetoothDevice,
+    pub(crate) device: ble::Device,
 }
 
 // ── VitalClientConfig ─────────────────────────────────────────────────────────
@@ -364,45 +328,23 @@ impl VitalClient {
     /// all found before returning. Every device returned has already been
     /// granted the service, so [`VitalClient::connect_to`] does not scan again.
     pub async fn scan_all(&self) -> Result<Vec<VitalDevice>> {
-        let bluetooth = Bluetooth::shared();
-        bluetooth
-            .availability()
-            .await
-            .context("Bluetooth is not usable")?;
+        ble::ready().await?;
 
         info!(
             "scan_all: scanning for {} s …",
             self.config.scan_timeout_secs
         );
-        let mut scan = bluetooth
-            .request_le_scan(scan_options(self.config.name_prefix.as_deref())?)
-            .await?;
-
-        // A device advertises repeatedly; keyed by id, each one is kept once.
-        let mut seen: BTreeMap<String, Candidate> = BTreeMap::new();
         let window = Duration::from_secs(self.config.scan_timeout_secs);
-        let _ = platform::timeout(window, async {
-            while let Some(candidate) = scan.next().await {
-                if !seen.contains_key(&candidate.id) {
-                    info!("scan_all: found {} id={}", candidate.label(), candidate.id);
-                }
-                seen.insert(candidate.id.clone(), candidate);
-            }
-        })
-        .await;
-        scan.stop(); // stop the radio before connecting to anything
-
-        // A scan grants nothing, so each sighting is adopted into a device with
-        // the grant it will need once connected.
-        let grant = vital_grant()?;
-        let mut found = vec![];
-        for (id, candidate) in seen {
-            let name = candidate.label().to_owned();
-            match bluetooth.adopt_candidate(&candidate, grant.clone()).await {
-                Ok(device) => found.push(VitalDevice { name, id, device }),
-                Err(e) => warn!("scan_all: {name} ({id}) could not be adopted: {e}"),
-            }
-        }
+        let filter = vital_filter(self.config.name_prefix.as_deref());
+        let found: Vec<VitalDevice> = ble::scan(&[filter], window, &[VITAL_SERVICE_UUID])
+            .await?
+            .into_iter()
+            .map(|f| VitalDevice {
+                name: f.name,
+                id: f.id,
+                device: f.device,
+            })
+            .collect();
         info!("scan_all: {} device(s) found", found.len());
         Ok(found)
     }
@@ -421,22 +363,15 @@ impl VitalClient {
     /// acts as a deadline rather than a fixed window. Use this when one unit is
     /// expected; use [`VitalClient::scan_all`] when you need to choose.
     pub async fn connect(&self) -> Result<(mpsc::Receiver<VitalEvent>, VitalHandle)> {
-        let bluetooth = Bluetooth::shared();
-        bluetooth
-            .availability()
-            .await
-            .context("Bluetooth is not usable")?;
+        ble::ready().await?;
 
         info!(
             "scanning for a Vital device (timeout: {} s) …",
             self.config.scan_timeout_secs
         );
-        let chooser = FirstMatch::with_timeout(Duration::from_secs(self.config.scan_timeout_secs));
-        let device = bluetooth
-            .request_device_with(
-                request_options(self.config.name_prefix.as_deref())?,
-                &chooser,
-            )
+        let filter = vital_filter(self.config.name_prefix.as_deref());
+        let timeout = Duration::from_secs(self.config.scan_timeout_secs);
+        let device = ble::request_first(&[filter], &[VITAL_SERVICE_UUID], timeout)
             .await
             .map_err(|e| {
                 anyhow!(
@@ -445,7 +380,7 @@ impl VitalClient {
                 )
             })?;
 
-        let name = device.name().unwrap_or_else(|| device.id().to_owned());
+        let name = device.name().unwrap_or_else(|| device.id());
         info!("found device: {name}");
         self.setup_device(device, name).await
     }
@@ -453,25 +388,25 @@ impl VitalClient {
     /// Connect, subscribe, and build the handle.
     async fn setup_device(
         &self,
-        device: BluetoothDevice,
+        device: ble::Device,
         device_name: String,
     ) -> Result<(mpsc::Receiver<VitalEvent>, VitalHandle)> {
-        let gatt = device.gatt();
+        let gatt = device.link();
 
         // `connect()` has no deadline of its own — it waits for the peripheral
         // for as long as that takes — so one is imposed here.
-        platform::timeout(Duration::from_secs(10), gatt.connect())
+        platform::timeout(Duration::from_secs(10), device.connect())
             .await
             .map_err(|_| anyhow!("BLE connect() timed out after 10 s"))??;
 
         // One service holds everything, so a single discovery pass is the lot.
         let service = platform::timeout(
             Duration::from_secs(15),
-            gatt.get_primary_service(VITAL_SERVICE_UUID),
+            gatt.primary_service(VITAL_SERVICE_UUID),
         )
         .await
         .map_err(|_| anyhow!("service discovery timed out after 15 s"))??;
-        let chars = service.get_characteristics(None).await?;
+        let chars = service.characteristics().await?;
         info!(
             "{device_name}: connected, {} characteristic(s) discovered",
             chars.len()
@@ -503,8 +438,8 @@ impl VitalClient {
         // ── Disconnect watcher ────────────────────────────────────────────────
         // Usually notices before the notification streams do.
         let watcher_ctx = ctx.clone();
-        let device_id = device.id().to_owned();
-        let mut disconnects = device.watch_disconnect();
+        let device_id = device.id();
+        let mut disconnects = device.disconnects();
         platform::spawn(async move {
             if disconnects.next().await.is_some() {
                 info!("device {device_id} disconnected");
@@ -565,20 +500,20 @@ impl VitalClient {
 /// does not disconnect — the link lives as long as the adapter session holds it, so
 /// call [`VitalHandle::disconnect`] when you mean to let go.
 pub struct VitalHandle {
-    gatt: RemoteGattServer,
-    eeg_char: RemoteGattCharacteristic,
-    mode_char: RemoteGattCharacteristic,
-    version_char: RemoteGattCharacteristic,
-    accelerometer_char: Option<RemoteGattCharacteristic>,
-    battery_char: Option<RemoteGattCharacteristic>,
-    rename_char: Option<RemoteGattCharacteristic>,
-    firmware_control_char: Option<RemoteGattCharacteristic>,
+    gatt: Link,
+    eeg_char: Char,
+    mode_char: Char,
+    version_char: Char,
+    accelerometer_char: Option<Char>,
+    battery_char: Option<Char>,
+    rename_char: Option<Char>,
+    firmware_control_char: Option<Char>,
     mode: Arc<AtomicU16>,
     default_mode: SensorMode,
     ctx: StreamContext,
 }
 
-// `webbluetooth`'s GATT handles are not `Debug`, so this reports the state a
+// The GATT handles are not `Debug`, so this reports the state a
 // reader of a log actually wants: what the device is doing and what is wired up.
 impl std::fmt::Debug for VitalHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -635,7 +570,7 @@ impl VitalHandle {
         // acknowledged one, and a silent failure here looks exactly like a
         // device that is connected but sending nothing.
         self.mode_char
-            .write_value_with_response(&mode.encode())
+            .write(&mode.encode())
             .await
             .with_context(|| format!("failed to set sensor mode to {mode:?}"))?;
         info!(
@@ -666,7 +601,7 @@ impl VitalHandle {
     pub async fn read_mode(&self) -> Result<Option<SensorMode>> {
         let bytes = self
             .mode_char
-            .read_value()
+            .read()
             .await
             .context("failed to read the sensor mode back")?;
         match <[u8; 2]>::try_from(bytes.as_slice()) {
@@ -768,7 +703,7 @@ impl VitalHandle {
     pub async fn firmware_version(&self) -> Result<FirmwareVersion> {
         let bytes = self
             .version_char
-            .read_value()
+            .read()
             .await
             .context("failed to read the device version")?;
         Ok(parse_firmware_version(&bytes))
@@ -800,7 +735,7 @@ impl VitalHandle {
             .ok_or_else(|| anyhow!("this device does not expose the rename characteristic"))?;
         warn!("renaming to {name:?} — the device will reboot and the link will drop");
         characteristic
-            .write_value_with_response(name.as_bytes())
+            .write(name.as_bytes())
             .await
             .context("failed to write the new device name")?;
         Ok(())
@@ -820,7 +755,7 @@ impl VitalHandle {
             .as_ref()
             .ok_or_else(|| anyhow!("this device does not expose the control characteristic"))?;
         characteristic
-            .write_value_with_response(&firmware::encode_control(firmware::OTA_QUERY_PROGRESS))
+            .write(&firmware::encode_control(firmware::OTA_QUERY_PROGRESS))
             .await
             .context("failed to request firmware progress")?;
         Ok(())
@@ -840,7 +775,7 @@ impl VitalHandle {
             .as_ref()
             .ok_or_else(|| anyhow!("this device does not expose the control characteristic"))?;
         let bytes = characteristic
-            .read_value()
+            .read()
             .await
             .context("failed to read the device chunk count")?;
         if bytes == UNWRITTEN_ATTRIBUTE_VALUE {
